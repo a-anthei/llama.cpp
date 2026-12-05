@@ -12773,32 +12773,45 @@ void ggml_compute_forward_lightning_indexer(
     const int ir1 = MIN(ir0 + dr, nr);
 
     for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
+        for (int ik = ir0; ik < ir1; ++ik) {
+            bool any_live = false;
+            for (int t = 0; t < n_tokens; ++t) {
+                const ggml_fp16_t * m_row = (ggml_fp16_t *) ((char *) m->data + t*nbm1 + (s%nem3)*nbm3);
+                if (GGML_CPU_FP16_TO_FP32(m_row[ik]) != -INFINITY) {
+                    any_live = true;
+                    break;
+                }
+            }
+            if (!any_live) {
+                for (int t = 0; t < n_tokens; ++t) {
+                    float * dst_row = (float *) ((char *) dst->data + t*nb1 + s*nb3);
+                    dst_row[ik] = -INFINITY;
+                }
+                continue;
+            }
+            const char * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+            const float * k_f32 = k_row_f32;
+            if (k_to_float) {
+                k_to_float(k_row, k_row_f32, n_embd);
+            } else {
+                k_f32 = (const float *) k_row;
+            }
+            for (int t = 0; t < n_tokens; ++t) {
+                const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+                const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+                float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
                 const float m_val = GGML_CPU_FP16_TO_FP32(m_row[ik]);
                 if (m_val == -INFINITY) {
                     dst_row[ik] = -INFINITY;
                     continue;
                 }
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
-                }
                 float score = 0.0f;
                 for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
                     float qk = 0.0f;
                     const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
+                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_f32, 0, 1);
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
-                // apply mask
                 dst_row[ik] = score + m_val;
             }
         }

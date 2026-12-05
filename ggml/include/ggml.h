@@ -2666,6 +2666,7 @@ extern "C" {
 
 #define GGML_INTERNAL_OP_PARAMS 8
     // the params of an internal op are stored in the op_params of the node, starting at this index
+#define GGML_CUSTOM_PREFIX_COPY_MAGIC 0x50524658
 
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,

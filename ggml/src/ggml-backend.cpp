@@ -840,6 +840,25 @@ ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend) {
 
 // backend copy
 
+// custom ops with GGML_CUSTOM_PREFIX_COPY_MAGIC report an active leading byte count for H2D transfer
+static size_t ggml_backend_tensor_copy_nbytes(const struct ggml_tensor * src) {
+    const size_t full = ggml_nbytes(src);
+    const struct ggml_tensor * base = src;
+    while (base->view_src != NULL && base->view_offs == 0 && ggml_nbytes(base->view_src) == full) {
+        base = base->view_src;
+    }
+    if (base->op == GGML_OP_CUSTOM &&
+            base->op_params[GGML_INTERNAL_OP_PARAMS + 1] == GGML_CUSTOM_PREFIX_COPY_MAGIC) {
+        const uint64_t lo = (uint32_t) base->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+        const uint64_t hi = (uint32_t) base->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+        const uint64_t active = lo | (hi << 32);
+        if (active > 0 && active < full) {
+            return (size_t) active;
+        }
+    }
+    return full;
+}
+
 void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
 
@@ -848,7 +867,7 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
     }
 
     if (ggml_backend_buffer_is_host(src->buffer)) {
-        ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
+        ggml_backend_tensor_set(dst, src->data, 0, ggml_backend_tensor_copy_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst->buffer)) {
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
     } else if (!ggml_backend_buffer_copy_tensor(src, dst)) {
@@ -2178,7 +2197,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_backend_tensor_copy_nbytes(input));
         return true;
     }
 
