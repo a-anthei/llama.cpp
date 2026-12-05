@@ -371,6 +371,14 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    printf("test-arg-parser: test draft context does not inherit --no-kv-offload\n\n");
+
+    params = common_params();
+    argv = {"binary_name", "-nkvo"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(params.no_kv_offload == true);
+    assert(common_base_params_to_speculative(params).no_kv_offload == false);
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
