@@ -896,20 +896,10 @@ static bool qwen4exp_cpu_has_avx2_fma() {
 #endif
 
 #if (defined(_MSC_VER) && defined(_M_X64)) || ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__))
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2,fma")))
-#endif
-static inline float qwen4exp_hsum256_ps(__m256 v) {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-    return _mm_cvtss_f32(s);
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2,fma")))
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, target("avx2,fma")))
 #endif
 static float qwen4exp_score4_avx2_fma(
         const float * k,
@@ -931,10 +921,17 @@ static float qwen4exp_score4_avx2_fma(
         s2 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(q2 + d), s2);
         s3 = _mm256_fmadd_ps(vk, _mm256_loadu_ps(q3 + d), s3);
     }
-    float d0 = qwen4exp_hsum256_ps(s0);
-    float d1 = qwen4exp_hsum256_ps(s1);
-    float d2 = qwen4exp_hsum256_ps(s2);
-    float d3 = qwen4exp_hsum256_ps(s3);
+    float buf[4][8];
+    _mm256_storeu_ps(buf[0], s0);
+    _mm256_storeu_ps(buf[1], s1);
+    _mm256_storeu_ps(buf[2], s2);
+    _mm256_storeu_ps(buf[3], s3);
+    _mm256_zeroupper();
+
+    float d0 = (buf[0][0] + buf[0][4]) + (buf[0][1] + buf[0][5]) + (buf[0][2] + buf[0][6]) + (buf[0][3] + buf[0][7]);
+    float d1 = (buf[1][0] + buf[1][4]) + (buf[1][1] + buf[1][5]) + (buf[1][2] + buf[1][6]) + (buf[1][3] + buf[1][7]);
+    float d2 = (buf[2][0] + buf[2][4]) + (buf[2][1] + buf[2][5]) + (buf[2][2] + buf[2][6]) + (buf[2][3] + buf[2][7]);
+    float d3 = (buf[3][0] + buf[3][4]) + (buf[3][1] + buf[3][5]) + (buf[3][2] + buf[3][6]) + (buf[3][3] + buf[3][7]);
     for (; d < idx_dim; ++d) {
         const float kv = k[d];
         d0 += kv * q0[d];
@@ -1015,6 +1012,19 @@ static inline float qwen4exp_score_query_heads(
     return score;
 }
 
+static bool qwen4exp_use_avx2_score() {
+#if (defined(_MSC_VER) && defined(_M_X64)) || ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__))
+    const char * env = std::getenv("LLAMA_QWEN4_SCALAR_SCORE");
+    if (env && env[0] == '1' && env[1] == '\0') {
+        return false;
+    }
+    static const bool hw_ok = qwen4exp_cpu_has_avx2_fma();
+    return hw_ok;
+#else
+    return false;
+#endif
+}
+
 // Single-pass KV-outer scan over RAM pooled indexer keys, scoring all queries against each dequantized key once.
 static void qwen4exp_indexer_score_cpu(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
     const ggml_tensor * q          = dst->src[0];
@@ -1038,11 +1048,7 @@ static void qwen4exp_indexer_score_cpu(ggml_tensor * dst, int ith, int nth, void
         return;
     }
 
-#if (defined(_MSC_VER) && defined(_M_X64)) || ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__))
-    static const bool use_avx2 = qwen4exp_cpu_has_avx2_fma();
-#else
-    const bool use_avx2 = false;
-#endif
+    const bool use_avx2 = qwen4exp_use_avx2_score();
 
     const float scale = 1.0f / sqrtf((float) idx_dim);
     const ggml_to_float_t k_to_float = pooled->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(pooled->type)->to_float;
@@ -1055,7 +1061,7 @@ static void qwen4exp_indexer_score_cpu(ggml_tensor * dst, int ith, int nth, void
     // pack queries contiguously in L1 so inner loops avoid strided pointer math
     const size_t q_stride_tok = (size_t) n_head * (size_t) idx_dim;
     const size_t q_total      = (size_t) n_tok * q_stride_tok;
-    alignas(32) float q_stack[8 * 4 * 256];
+    alignas(32) float q_stack[8 * 4 * 128];
     std::vector<float> q_heap;
     float * q_pack = q_stack;
     if (q_total > sizeof(q_stack) / sizeof(float)) {
@@ -1826,10 +1832,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     if (!cparams.offload_kqv && cparams.flash_attn && kv_layout_ok && stream_on) {
         // Path 1: RAM-resident KV sparse streaming to GPU flash attention
-        // CUDA/ROCm scan_mask and CPU FA skip -INFINITY suffix rows, so H2D copies only the active union prefix
+        // CUDA/ROCm scan_mask and CPU FA skip -INFINITY suffix rows, so H2D copies only the active union prefix when ng > 1
         const char * gpu_name = backend_gpu ? ggml_backend_dev_name(ggml_backend_get_device(backend_gpu)) : nullptr;
-        const bool allow_prefix_copy = (backend_gpu == nullptr) ||
-            (gpu_name != nullptr && (strncmp(gpu_name, "CUDA", 4) == 0 || strncmp(gpu_name, "ROCm", 4) == 0));
+        const char * prefix_env = std::getenv("LLAMA_QWEN4_PREFIX_COPY");
+        const bool prefix_enabled = !(prefix_env && prefix_env[0] == '0' && prefix_env[1] == '\0');
+        const bool allow_prefix_copy = prefix_enabled && (n_embd_head % 8 == 0) &&
+            ((backend_gpu == nullptr) ||
+             (gpu_name != nullptr && (strncmp(gpu_name, "CUDA", 4) == 0 || strncmp(gpu_name, "ROCm", 4) == 0)));
         const int64_t mask_pad = std::max<int64_t>(8, 64 / std::max<int64_t>(1, n_head / n_head_kv));
 
         if (n_tokens <= 8) {
@@ -1847,8 +1856,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             cb(top_k, "indexer_top_k", il);
 
             const int64_t n_compact  = GGML_PAD(std::min<int64_t>(n_kv, n_tokens * n_sel), 256);
-            const bool    use_prefix = allow_prefix_copy && n_compact >= 4096;
-            const int64_t ng_pad     = n_compact >= 4096 ? GGML_PAD(n_tokens, mask_pad) : n_tokens;
+            const bool    use_prefix = allow_prefix_copy && n_tokens > 1 && n_compact >= 4096;
+            const int64_t ng_pad     = use_prefix ? GGML_PAD(n_tokens, mask_pad) : n_tokens;
 
             ggml_tensor * cidx_args[3] = { top_k, inp_kpool->pool_idxs, inp_kpool->tail_idxs };
             ggml_tensor * compact_idxs = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_compact, 1, 1, 1,
@@ -1878,7 +1887,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
             ggml_tensor * mask_4d = ggml_reshape_4d(ctx0, compact_mask, n_compact, ng_pad, 1, 1);
             cur = build_attn_mha(q_cur, k_compact, v_compact, mask_4d, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    n_compact >= 4096 ? n_sel : 0, kq_scale, il);
+                    use_prefix ? n_sel : 0, kq_scale, il);
             ggml_tensor * fa = cur;
             while (fa->view_src) {
                 fa = fa->view_src;
@@ -1922,8 +1931,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                             q_cur->nb[1], q_cur->nb[2], (size_t) t0 * q_cur->nb[2]);
 
                 const int64_t n_compact  = GGML_PAD(std::min<int64_t>(n_kv, ng * n_sel), 256);
-                const bool    use_prefix = allow_prefix_copy && n_compact >= 4096;
-                const int64_t ng_pad     = n_compact >= 4096 ? GGML_PAD(ng, mask_pad) : ng;
+                const bool    use_prefix = allow_prefix_copy && ng > 1 && n_compact >= 4096;
+                const int64_t ng_pad     = use_prefix ? GGML_PAD(ng, mask_pad) : ng;
 
                 ggml_tensor * cidx_args[4] = { tk_g, inp_kpool->pool_idxs, tail_g, ts_g };
                 ggml_tensor * compact_idxs = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_compact, 1, 1, 1,
@@ -1953,7 +1962,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
                 ggml_tensor * mask_4d = ggml_reshape_4d(ctx0, compact_mask, n_compact, ng_pad, 1, 1);
                 ggml_tensor * out_g = build_attn_mha(q_g, k_compact, v_compact, mask_4d,
-                        nullptr, nullptr, nullptr, nullptr, nullptr, n_compact >= 4096 ? n_sel : 0, kq_scale, il);
+                        nullptr, nullptr, nullptr, nullptr, nullptr, use_prefix ? n_sel : 0, kq_scale, il);
                 ggml_tensor * fa = out_g;
                 while (fa->view_src) {
                     fa = fa->view_src;
