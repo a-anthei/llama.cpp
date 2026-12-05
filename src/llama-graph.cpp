@@ -3256,6 +3256,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
+        const ggml_tensor * k_base = k->view_src ? k->view_src : k;
+        if (!cparams.offload_kqv && k_base->buffer && ggml_backend_buffer_is_host(k_base->buffer)) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);

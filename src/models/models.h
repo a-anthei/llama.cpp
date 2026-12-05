@@ -3184,27 +3184,43 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps
+        // chunked re-pool of completed indexer blocks; returns the final scatter view of pooled keys
+        ggml_tensor * build_qsa_repool(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * packed,
+                            int   il);
+
+        // chunked lightning indexer + top-k over queries, returning { top_k, top_score } ([n_top_pool, n_tokens])
+        std::pair<ggml_tensor *, ggml_tensor *> build_qsa_score_topk(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_idx,
+                    ggml_tensor * pooled,
+                        int64_t   score_cap_bytes,
+                            int   il);
+
+        // QSA fallback additive mask [n_kv, n_tokens] of the top blocks and the tail
+        ggml_tensor * build_qsa_sel(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_idx,
+                    ggml_tensor * pooled,
+                            int   il);
+
+        // QSA self-attention: RAM-to-VRAM sparse streaming, VRAM compact gather, or dense-mask fallback
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * sel,
-                        int64_t   n_sel,
+                    ggml_tensor * q_idx,
+                    ggml_tensor * k_idx_packed,
                           float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
-
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
-        ggml_tensor * build_qsa_sel(
-  const llama_memory_hybrid_idx_context * mctx_hyb,
-          llm_graph_input_kpool * inp_kpool,
-                    ggml_tensor * cur,
-                    ggml_tensor * inp_pos,
-                            int   il);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

@@ -2958,6 +2958,15 @@ uint32_t llama_context::graph_max_nodes() const {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
     }
 
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool > 0) {
+        const uint32_t n_qsa_layers = std::max<uint32_t>(1u, model.hparams.n_layer_all / 4u + 1u);
+        const uint32_t n_pool_max   = cparams.n_ctx / model.hparams.indexer_kpool;
+        const uint32_t n_repool     = std::max<uint32_t>(1u, (n_pool_max + 16383u) / 16384u);
+        const uint32_t n_attn_chk   = std::max<uint32_t>(1u, (cparams.n_ubatch + 15u) / 16u);
+        const uint32_t qsa_floor    = 4096u + n_qsa_layers * (16u * n_repool + 28u * n_attn_chk + 128u);
+        res = std::max(res, qsa_floor);
+    }
+
     if (cparams.training) {
         res *= 4;
     }
