@@ -52,12 +52,13 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         nullptr
     )),
+    // keep recurrent state on layer device even with --no-kv-offload
     mem_recr(new llama_memory_recurrent(
         model,
         no_alloc,
         type_r,
         type_s,
-        offload,
+        /* offload = */ true,
         rs_size,
         n_seq_max,
         n_rs_seq,
