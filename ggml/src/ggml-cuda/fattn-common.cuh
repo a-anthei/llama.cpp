@@ -1052,7 +1052,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * max_cols, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1367,8 +1367,9 @@ void launch_fattn(
     size_t nb23 = V->nb[3];
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
-    int32_t n_kv_max = 0;
-    size_t  n_lists  = 0;
+    int32_t   n_kv_max        = 0;
+    size_t    n_lists         = 0;
+    int32_t * sparse_max_cols = nullptr;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -1377,8 +1378,10 @@ void launch_fattn(
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        KV_max.alloc(size_t(n_kv_max)*n_lists + 2*n_lists);
+        sparse_max_cols = KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists;
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists,
+                sparse_max_cols, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
     const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
@@ -1413,6 +1416,8 @@ void launch_fattn(
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+    const int32_t * prefix_kv_max = scan_mask ? KV_max.ptr : (use_sparse ? sparse_max_cols : nullptr);
+    const int32_t   prefix_ntiles = scan_mask ? ntiles_x   : (int32_t) n_lists;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1424,12 +1429,12 @@ void launch_fattn(
             const bool k_row_packed = nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12;
             const to_fp16_rows_cuda_t to_fp16_rows = rows && k_row_packed ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            const to_fp16_prefix_cuda_t to_fp16_prefix = !rows && scan_mask && Q->ne[3] == 1 && K->ne[3] == 1 && k_row_packed ?
+            const to_fp16_prefix_cuda_t to_fp16_prefix = !kv_rows && prefix_kv_max && Q->ne[3] == 1 && K->ne[3] == 1 && k_row_packed ?
                 ggml_get_to_fp16_prefix_cuda(K->type) : nullptr;
-            if (to_fp16_rows) {
+            if (to_fp16_rows && !(use_sparse && to_fp16_prefix && n_rows >= K->ne[1]/2)) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
             } else if (to_fp16_prefix) {
-                to_fp16_prefix(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], KV_max.ptr, ntiles_x, main_stream);
+                to_fp16_prefix(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], prefix_kv_max, prefix_ntiles, main_stream);
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -1469,12 +1474,12 @@ void launch_fattn(
                 const bool v_row_packed = nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22;
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && v_row_packed ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-                const to_fp16_prefix_cuda_t to_fp16_prefix = !rows && scan_mask && Q->ne[3] == 1 && V->ne[3] == 1 && v_row_packed ?
+                const to_fp16_prefix_cuda_t to_fp16_prefix = !kv_rows && prefix_kv_max && Q->ne[3] == 1 && V->ne[3] == 1 && v_row_packed ?
                     ggml_get_to_fp16_prefix_cuda(V->type) : nullptr;
-                if (to_fp16_rows) {
+                if (to_fp16_rows && !(use_sparse && to_fp16_prefix && n_rows >= V->ne[1]/2)) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
                 } else if (to_fp16_prefix) {
-                    to_fp16_prefix(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], KV_max.ptr, ntiles_x, main_stream);
+                    to_fp16_prefix(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], prefix_kv_max, prefix_ntiles, main_stream);
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);

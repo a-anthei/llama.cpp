@@ -320,7 +320,7 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    cparams.n_outputs_max = params.n_outputs_max == 0 || (llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -829,10 +829,13 @@ void llama_context::sched_reserve() {
     int n_input_tensors_tg = -1;
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    // DFlash only runs token-draft batches up to n_outputs_max and embd-inject batches up to n_tokens
+    const bool     dflash_split_reserve = model.arch == LLM_ARCH_DFLASH && n_outputs_pp < n_tokens;
+    const uint32_t n_tokens_pp          = dflash_split_reserve ? std::max(n_seqs, n_outputs_pp) : n_tokens;
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -843,7 +846,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -856,6 +859,20 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    if (dflash_split_reserve) {
+        std::vector<size_t> inject_sizes(backend_ptrs.size(), 0);
+        auto * gf_inj = graph_reserve(n_tokens, n_seqs, 1, mctx.get(),
+                model.no_alloc(), model.no_alloc() ? inject_sizes.data() : nullptr, /*use_embd=*/ true);
+        if (!gf_inj) {
+            throw std::runtime_error("failed to allocate compute inject buffers");
+        }
+        if (model.no_alloc()) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], inject_sizes[i]);
+            }
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -889,7 +906,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
@@ -1059,10 +1076,17 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+        const bool     dflash_split_reserve = model.arch == LLM_ARCH_DFLASH && n_outputs_max < n_tokens;
+        const uint32_t n_tokens_res = dflash_split_reserve ? std::max(n_seqs, n_outputs_max) : n_tokens;
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+        auto * gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+        }
+        if (gf && dflash_split_reserve) {
+            if (!graph_reserve(n_tokens, n_seqs, 1, mctx.get(), false, nullptr, /*use_embd=*/ true)) {
+                LLAMA_LOG_ERROR("%s: failed to reserve inject graph after the memory update\n", __func__);
+            }
         }
     }
 
@@ -3040,7 +3064,7 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool use_embd) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3065,6 +3089,11 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+    if (use_embd) {
+        ubatch.data->embd.resize(1);
+        ubatch.token = nullptr;
+        ubatch.embd  = ubatch.data->embd.data();
+    }
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
