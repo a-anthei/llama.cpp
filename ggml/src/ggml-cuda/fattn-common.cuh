@@ -1381,6 +1381,35 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
+    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
+    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
+    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+
+    // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+    // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+    //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+    // The scan reads ncols1 mask rows per tile, including the last tile.
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 &&
+        (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows || (ggml_get_op_params_i32(KQV, 4) > 0 && n_kv_cols >= 4096));
+    if (scan_mask) {
+        const int64_t s31 = mask->nb[1] / sizeof(half2);
+        const int64_t s33 = mask->nb[3] / sizeof(half2);
+
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+
+        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
+        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
+
+        KV_max.alloc(ne_KV_max);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
@@ -1392,10 +1421,15 @@ void launch_fattn(
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            const bool k_row_packed = nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12;
+            const to_fp16_rows_cuda_t to_fp16_rows = rows && k_row_packed ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+            const to_fp16_prefix_cuda_t to_fp16_prefix = !rows && scan_mask && Q->ne[3] == 1 && K->ne[3] == 1 && k_row_packed ?
+                ggml_get_to_fp16_prefix_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+            } else if (to_fp16_prefix) {
+                to_fp16_prefix(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], KV_max.ptr, ntiles_x, main_stream);
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -1432,10 +1466,15 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const bool v_row_packed = nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22;
+                const to_fp16_rows_cuda_t to_fp16_rows = rows && v_row_packed ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                const to_fp16_prefix_cuda_t to_fp16_prefix = !rows && scan_mask && Q->ne[3] == 1 && V->ne[3] == 1 && v_row_packed ?
+                    ggml_get_to_fp16_prefix_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                } else if (to_fp16_prefix) {
+                    to_fp16_prefix(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], KV_max.ptr, ntiles_x, main_stream);
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
@@ -1468,35 +1507,6 @@ void launch_fattn(
     GGML_ASSERT(nb21 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
-
-    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
-    const int gqa_ratio    = Q->ne[2] / K->ne[2];
-    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
-    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
-
-    // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
-    // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
-    //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 &&
-        (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows || (ggml_get_op_params_i32(KQV, 4) > 0 && n_kv_cols >= 4096));
-    if (scan_mask) {
-        const int64_t s31 = mask->nb[1] / sizeof(half2);
-        const int64_t s33 = mask->nb[3] / sizeof(half2);
-
-        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
-        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
-
-        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
-
-        KV_max.alloc(ne_KV_max);
-        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
-        CUDA_CHECK(cudaGetLastError());
-    }
 
     // K/V are shared by all slices when read through kv_rows
     if (kv_rows) {

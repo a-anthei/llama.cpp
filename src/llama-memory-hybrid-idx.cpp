@@ -8,9 +8,88 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+
+struct llama_memory_hybrid_idx::gpu_pool_store {
+    explicit gpu_pool_store(bool no_alloc) : bufs(no_alloc) {}
+
+    llama_memory_bufs          bufs;
+    std::vector<ggml_tensor *> layer_k;     // indexed by il
+    std::vector<int32_t>       qsa_layers;
+    uint32_t                   real_cap   = 0;
+    uint32_t                   pad_slots  = 0;
+    uint32_t                   idx_dim    = 0;
+    std::vector<int32_t>       synced_cell; // [real_cap], -1 = unsynced
+    uint32_t                   high_water = 0;
+};
+
+static uint32_t kpool_pad_count(uint32_t n_pool) {
+    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
+static bool gpu_pool_type_supported(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool gpu_pool_dev_supported(ggml_backend_dev_t dev, ggml_type type_k, uint32_t idx_dim, uint32_t n_idx_h) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    if (!buft) {
+        return false;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 12,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(buft, 0) };
+    if (!buf) {
+        return false;
+    }
+
+    ggml_tensor * pool_2d  = ggml_new_tensor_2d(ctx.get(), type_k, idx_dim, 64);
+    ggml_tensor * src_f32  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, idx_dim, 1);
+    ggml_tensor * idx_i64  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+    ggml_tensor * set_op   = ggml_set_rows(ctx.get(), pool_2d, src_f32, idx_i64);
+    pool_2d->buffer = buf.get();
+    src_f32->buffer = buf.get();
+    idx_i64->buffer = buf.get();
+    set_op->buffer  = buf.get();
+    if (!ggml_backend_dev_supports_op(dev, set_op)) {
+        return false;
+    }
+
+    ggml_tensor * q_f32    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, idx_dim, n_idx_h, 1);
+    ggml_tensor * pool_3d  = ggml_new_tensor_3d(ctx.get(), type_k, idx_dim, 1, 64);
+    ggml_tensor * w_f32    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_idx_h, 1);
+    ggml_tensor * mask_f16 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 1);
+    ggml_tensor * idx_op   = ggml_lightning_indexer(ctx.get(), q_f32, pool_3d, w_f32, mask_f16);
+    q_f32->buffer    = buf.get();
+    pool_3d->buffer  = buf.get();
+    w_f32->buffer    = buf.get();
+    mask_f16->buffer = buf.get();
+    idx_op->buffer   = buf.get();
+    return ggml_backend_dev_supports_op(dev, idx_op);
+}
 
 //
 // llama_memory_hybrid_idx
@@ -69,7 +148,108 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    const char * gpu_pool_env = std::getenv("LLAMA_QWEN4_GPU_POOL");
+    const bool   disabled     = gpu_pool_env && gpu_pool_env[0] == '0' && gpu_pool_env[1] == '\0';
+    const bool   force_on     = gpu_pool_env && gpu_pool_env[0] == '1' && gpu_pool_env[1] == '\0';
+
+    const uint32_t kpool   = hparams_idx.indexer_kpool;
+    const uint32_t idx_dim = hparams_idx.indexer_head_size;
+    const uint32_t n_idx_h = hparams_idx.indexer_n_head;
+    const bool head_ok     = idx_dim == 128 && (n_idx_h == 4 || n_idx_h == 16 || n_idx_h == 32 || n_idx_h == 64);
+
+    if (!no_alloc && !offload && mem_idx && !disabled && n_seq_max == 1 &&
+            model.arch == LLM_ARCH_QWEN4EXP && kpool > 0 && head_ok && gpu_pool_type_supported(type_k)) {
+        const uint32_t n_layer = hparams_idx.n_layer();
+        std::vector<int32_t> qsa_layers;
+        std::map<ggml_backend_dev_t, std::vector<int32_t>> dev_layers;
+        bool all_gpu = true;
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (!hparams_idx.has_kv(il) || !filter_idx(il)) {
+                continue;
+            }
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                all_gpu = false;
+                break;
+            }
+            if (dev_layers.find(dev) == dev_layers.end() && !gpu_pool_dev_supported(dev, type_k, idx_dim, n_idx_h)) {
+                all_gpu = false;
+                break;
+            }
+            qsa_layers.push_back((int32_t) il);
+            dev_layers[dev].push_back((int32_t) il);
+        }
+
+        if (all_gpu && !qsa_layers.empty()) {
+            const uint32_t max_pools = (kv_size / kpool) * n_seq_max;
+            const uint32_t real_cap  = kpool_pad_count(max_pools);
+            const uint32_t pad_slots = 1024;
+            const uint32_t pad_cap   = real_cap + pad_slots;
+            const size_t   row_bytes = ggml_row_size(type_k, idx_dim);
+            const size_t   layer_sz  = (size_t) pad_cap * row_bytes;
+
+            bool fits_vram = true;
+            for (const auto & [dev, layers_on_dev] : dev_layers) {
+                size_t free_mem  = 0;
+                size_t total_mem = 0;
+                ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+                const size_t needed = layer_sz * layers_on_dev.size();
+                if (total_mem > 0) {
+                    const size_t margin = force_on ? (128ULL << 20) : std::min<size_t>(1024ULL << 20, total_mem / 4);
+                    if (free_mem < needed + margin) {
+                        LLAMA_LOG_INFO("%s: skipping GPU pooled indexer cache on %s (need %.2f MiB + %.0f MiB margin, free %.2f MiB)\n",
+                                __func__, ggml_backend_dev_name(dev),
+                                needed / 1048576.0, margin / 1048576.0, free_mem / 1048576.0);
+                        fits_vram = false;
+                        break;
+                    }
+                }
+            }
+
+            if (fits_vram) {
+                try {
+                    auto store = std::make_unique<gpu_pool_store>(no_alloc);
+                    store->layer_k.assign(n_layer, nullptr);
+                    store->qsa_layers  = qsa_layers;
+                    store->real_cap    = real_cap;
+                    store->pad_slots   = pad_slots;
+                    store->idx_dim     = idx_dim;
+                    store->synced_cell.assign(real_cap, -1);
+
+                    for (const auto & [dev, layers_on_dev] : dev_layers) {
+                        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+                        ggml_init_params params = {
+                            /*.mem_size   =*/ ggml_tensor_overhead() * layers_on_dev.size(),
+                            /*.mem_buffer =*/ nullptr,
+                            /*.no_alloc   =*/ true,
+                        };
+                        ggml_context_ptr ctx { ggml_init(params) };
+                        if (!ctx) {
+                            throw std::runtime_error("failed to create ggml context for GPU pooled indexer cache");
+                        }
+                        for (int32_t il : layers_on_dev) {
+                            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type_k, idx_dim, pad_cap);
+                            ggml_format_name(t, "idx_gpu_pool_l%d", il);
+                            store->layer_k[il] = t;
+                        }
+                        ggml_backend_buffer_t buf = store->bufs.emplace(std::move(ctx), buft, "gpu indexer pool");
+                        LLAMA_LOG_INFO("%s: %10s GPU pooled indexer buffer = %7.2f MiB (%zu layers x %u pools, %s)\n",
+                                __func__, ggml_backend_buffer_name(buf),
+                                ggml_backend_buffer_get_size(buf) / 1048576.0,
+                                layers_on_dev.size(), real_cap, ggml_type_name(type_k));
+                    }
+
+                    gpu_pool = std::move(store);
+                } catch (const std::exception & err) {
+                    LLAMA_LOG_WARN("%s: GPU pooled indexer cache disabled (%s); falling back to CPU scoring\n",
+                            __func__, err.what());
+                }
+            }
+        }
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -144,6 +324,23 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
 }
 
+// Which cells of a sequence make up which pool, for the whole cache.
+struct llama_memory_hybrid_idx::kpool_layout {
+    struct seq {
+        llama_pos pos_min = 0;
+        uint32_t  strm    = 0; // Stream holding this sequence's cells
+        std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
+        std::vector<uint32_t> pools;
+
+        // Where the pool scan stopped, so an append resumes instead of starting over.
+        size_t j_next = 0;
+    };
+
+    std::array<seq, LLAMA_MAX_SEQ> seqs;
+
+    uint32_t n_pool_real = 0;
+};
+
 void llama_memory_hybrid_idx::clear(bool data) {
     llama_memory_hybrid::clear(data);
 
@@ -151,6 +348,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
     }
+    gpu_pool_invalidate(0);
 }
 
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
@@ -190,6 +388,19 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
         mem_idx->seq_rm(seq_id, p0, p1);
         mem_idx_stale_set(seq_id, stale);
+
+        if (gpu_pool) {
+            // preserve synced VRAM pools before p0 on single-sequence tail rollback (e.g. DFlash2 rejection)
+            if (seq_id >= 0 && p0 > 0 && p1 < 0 && stale > 0 && mem_idx->get_n_seq_max() == 1 && kpool_lay) {
+                const auto & sq = kpool_lay->seqs[seq_id];
+                const uint32_t kpool = hparams_idx.indexer_kpool;
+                auto it = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale,
+                        [&](uint32_t j, llama_pos p) { return sq.cells[j + kpool - 1].first < p; });
+                gpu_pool_invalidate((uint32_t) (it - sq.pools.begin()));
+            } else {
+                gpu_pool_invalidate(0);
+            }
+        }
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
@@ -207,6 +418,7 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
     }
+    gpu_pool_invalidate(0);
 }
 
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
@@ -217,6 +429,7 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
         // every other sequence loses its cells, so their layouts must rebuild
         mem_idx_stale_set(-1, 0);
     }
+    gpu_pool_invalidate(0);
 }
 
 void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -228,6 +441,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
         mem_idx->seq_add(seq_id, p0, p1, shift);
         mem_idx_stale_set(seq_id, stale);
     }
+    gpu_pool_invalidate(0);
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -237,6 +451,7 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
         mem_idx->seq_div(seq_id, p0, p1, d);
         mem_idx_stale_set(seq_id, 0);
     }
+    gpu_pool_invalidate(0);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
@@ -244,6 +459,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 
     if (mem_idx) {
         for (const auto & buft_size : mem_idx->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    }
+    if (gpu_pool) {
+        for (const auto & buft_size : gpu_pool->bufs.memory_breakdown()) {
             mb[buft_size.first] += buft_size.second;
         }
     }
@@ -283,6 +503,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                 mem_idx_stale_set(seq_id, 0);
             }
         }
+        gpu_pool_invalidate(0);
 
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
@@ -308,10 +529,131 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
     }
+    gpu_pool_invalidate(0);
 }
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
+}
+
+bool llama_memory_hybrid_idx::has_gpu_pool() const {
+    return gpu_pool != nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_idx::get_gpu_pool_k(int32_t il) const {
+    if (!gpu_pool || il < 0 || (size_t) il >= gpu_pool->layer_k.size()) {
+        return nullptr;
+    }
+    return gpu_pool->layer_k[il];
+}
+
+uint32_t llama_memory_hybrid_idx::get_gpu_pool_real_cap() const {
+    return gpu_pool ? gpu_pool->real_cap : 0;
+}
+
+uint32_t llama_memory_hybrid_idx::get_gpu_pool_pad_slots() const {
+    return gpu_pool ? gpu_pool->pad_slots : 0;
+}
+
+void llama_memory_hybrid_idx::gpu_pool_invalidate(uint32_t from_ip) {
+    if (!gpu_pool) {
+        return;
+    }
+    if (from_ip < gpu_pool->synced_cell.size()) {
+        const uint32_t end_ip = std::min<uint32_t>((uint32_t) gpu_pool->synced_cell.size(), std::max(gpu_pool->high_water, from_ip));
+        if (from_ip == 0) {
+            std::fill(gpu_pool->synced_cell.begin(), gpu_pool->synced_cell.end(), -1);
+            gpu_pool->high_water = 0;
+        } else {
+            for (uint32_t ip = from_ip; ip < end_ip; ++ip) {
+                gpu_pool->synced_cell[ip] = -1;
+            }
+            if (from_ip < gpu_pool->high_water) {
+                gpu_pool->high_water = from_ip;
+            }
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::gpu_pool_sync(
+        const int32_t * pcell,
+        uint32_t        n_pool_real,
+        const uint8_t * is_new_in_ub,
+        bool            scatter_gpu_pool) const {
+    if (!gpu_pool || !mem_idx) {
+        return;
+    }
+    GGML_ASSERT(n_pool_real <= gpu_pool->real_cap);
+
+    auto & synced = gpu_pool->synced_cell;
+    if (n_pool_real < gpu_pool->high_water) {
+        for (uint32_t ip = n_pool_real; ip < gpu_pool->high_water; ++ip) {
+            synced[ip] = -1;
+        }
+    }
+    gpu_pool->high_water = n_pool_real;
+
+    if (!scatter_gpu_pool) {
+        // this step will not scatter pooled_new into VRAM; mark touched slots unsynced for the next GPU-pool step
+        for (uint32_t ip = 0; ip < n_pool_real; ++ip) {
+            if (is_new_in_ub[ip] || synced[ip] != pcell[ip]) {
+                synced[ip] = -1;
+            }
+        }
+        return;
+    }
+
+    // collect contiguous dirty runs whose authoritative pooled keys already sit in RAM mem_idx
+    std::vector<std::pair<uint32_t, uint32_t>> dirty_runs;
+    uint32_t ip = 0;
+    while (ip < n_pool_real) {
+        if (!is_new_in_ub[ip] && synced[ip] != pcell[ip]) {
+            const uint32_t start = ip;
+            while (ip < n_pool_real && !is_new_in_ub[ip] && synced[ip] != pcell[ip]) {
+                ++ip;
+            }
+            dirty_runs.emplace_back(start, ip);
+        } else {
+            ++ip;
+        }
+    }
+
+    if (!dirty_runs.empty()) {
+        std::vector<uint8_t> stage;
+        constexpr size_t MAX_STAGE_BYTES = 4ULL * 1024 * 1024;
+
+        for (int32_t il : gpu_pool->qsa_layers) {
+            ggml_tensor * k_stor = mem_idx->get_k_storage(il);
+            ggml_tensor * g_pool = gpu_pool->layer_k[il];
+            GGML_ASSERT(k_stor && g_pool && ggml_backend_buffer_is_host(k_stor->buffer));
+            GGML_ASSERT(k_stor->type == g_pool->type);
+
+            const int64_t n_tok       = k_stor->ne[0] - (int64_t) gpu_pool->idx_dim;
+            const size_t  pooled_offs = ggml_row_size(k_stor->type, n_tok);
+            const size_t  row_bytes   = ggml_row_size(k_stor->type, gpu_pool->idx_dim);
+            const uint32_t max_rows   = std::max<uint32_t>(1u, (uint32_t) (MAX_STAGE_BYTES / row_bytes));
+            const int64_t n_cells     = k_stor->ne[1] * k_stor->ne[2];
+            const char *  src_base    = (const char *) k_stor->data + pooled_offs;
+            const size_t  src_stride  = k_stor->nb[1];
+
+            for (const auto & [r0, r1] : dirty_runs) {
+                for (uint32_t c0 = r0; c0 < r1; c0 += max_rows) {
+                    const uint32_t cn = std::min<uint32_t>(max_rows, r1 - c0);
+                    stage.resize((size_t) cn * row_bytes);
+                    for (uint32_t i = 0; i < cn; ++i) {
+                        const int32_t cell = pcell[c0 + i];
+                        GGML_ASSERT(cell >= 0 && (int64_t) cell < n_cells);
+                        memcpy(stage.data() + (size_t) i * row_bytes, src_base + (size_t) cell * src_stride, row_bytes);
+                    }
+                    ggml_backend_tensor_set(g_pool, stage.data(), (size_t) c0 * row_bytes, (size_t) cn * row_bytes);
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < n_pool_real; ++i) {
+        synced[i] = pcell[i];
+    }
 }
 
 //
@@ -330,23 +672,6 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
     return res;
 }
 
-// Which cells of a sequence make up which pool, for the whole cache.
-struct llama_memory_hybrid_idx::kpool_layout {
-    struct seq {
-        llama_pos pos_min = 0;
-        uint32_t  strm    = 0; // Stream holding this sequence's cells
-        std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
-        std::vector<uint32_t> pools;
-
-        // Where the pool scan stopped, so an append resumes instead of starting over.
-        size_t j_next = 0;
-    };
-
-    std::array<seq, LLAMA_MAX_SEQ> seqs;
-
-    uint32_t n_pool_real = 0;
-};
-
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
     std::vector<uint32_t> is_new;
@@ -363,7 +688,7 @@ namespace {
 
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+    return kpool_pad_count(n_pool);
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -747,9 +1072,18 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
+bool llama_memory_hybrid_idx_context::has_gpu_pool() const {
+    return mem != nullptr && mem->has_gpu_pool();
+}
+
+ggml_tensor * llama_memory_hybrid_idx_context::get_gpu_pool_k(int32_t il) const {
+    return mem != nullptr ? mem->get_gpu_pool_k(il) : nullptr;
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
+        ggml_tensor * new_pool_gpu_slot, bool scatter_gpu_pool) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -783,6 +1117,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (new_pool_pos != nullptr) {
         GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_pos->buffer));
         GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
+    }
+    if (new_pool_gpu_slot != nullptr) {
+        GGML_ASSERT(mem->has_gpu_pool());
+        GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_gpu_slot->buffer));
+        GGML_ASSERT(new_pool_gpu_slot->ne[0] == (int64_t) n_new_g);
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
@@ -845,11 +1184,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     std::vector<llama_pos> pool_end;
     pool_end.reserve(n_pool);
 
-    int32_t * pcell = (int32_t *) pool_cells->data;
-    int32_t * pidx  = (int32_t *) pool_idxs->data;
-    int32_t * nidx  = (int32_t *) new_pool_idxs->data;
-    int64_t * nrep  = (int64_t *) new_pool_rep->data;
-    int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+    int32_t * pcell  = (int32_t *) pool_cells->data;
+    int32_t * pidx   = (int32_t *) pool_idxs->data;
+    int32_t * nidx   = (int32_t *) new_pool_idxs->data;
+    int64_t * nrep   = (int64_t *) new_pool_rep->data;
+    int32_t * npos   = new_pool_pos      != nullptr ? (int32_t *) new_pool_pos->data      : nullptr;
+    int64_t * ngslot = new_pool_gpu_slot != nullptr ? (int64_t *) new_pool_gpu_slot->data : nullptr;
+
+    const bool     has_gpool    = mem->has_gpu_pool();
+    const uint32_t gpool_rcap   = has_gpool ? mem->get_gpu_pool_real_cap() : 0;
+    const uint32_t gpool_pslots = has_gpool ? mem->get_gpu_pool_pad_slots() : 0;
+    uint32_t       gpool_dummy  = 0;
+    std::vector<uint8_t> is_new_in_ub(has_gpool ? n_pool : 0, 0);
 
     if (npos != nullptr) {
         std::fill(npos, npos + 4*n_new_g, 0);
@@ -874,6 +1220,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 is_rep[gcell(sq, rep)] = 1;
             }
 
+            const bool     in_ub = seq_in_ub[s] != 0;
+            const uint32_t ip    = (uint32_t) pool_end.size();
+
             if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
                 for (uint32_t k = 0; k < kpool; ++k) {
@@ -889,14 +1238,19 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     npos[2*n_new_g + i_new] = e.x;
                     npos[3*n_new_g + i_new] = sq.cells[j].first;
                 }
+                if (has_gpool && in_ub) {
+                    is_new_in_ub[ip] = 1;
+                }
+                if (ngslot != nullptr) {
+                    ngslot[i_new] = in_ub ? (int64_t) ip : (int64_t) (gpool_rcap + (gpool_dummy++ % gpool_pslots));
+                }
                 ++i_new;
             }
 
-            if (!seq_in_ub[s]) {
+            if (!in_ub) {
                 continue;
             }
 
-            const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
             pcell[ip] = (int32_t) gcell(sq, rep);
@@ -923,10 +1277,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
             nrep[i] = pad_cell;
+            if (ngslot != nullptr) {
+                ngslot[i] = (int64_t) (gpool_rcap + (gpool_dummy++ % gpool_pslots));
+            }
         }
     }
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
+    if (has_gpool) {
+        mem->gpu_pool_sync(pcell, n_pool_real, is_new_in_ub.data(), scatter_gpu_pool);
+    }
+
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
         pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
         for (uint32_t k = 0; k < kpool; ++k) {

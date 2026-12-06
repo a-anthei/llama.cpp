@@ -3189,7 +3189,8 @@ struct llama_model_qwen4exp : public llama_model_base {
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * packed,
-                            int   il);
+                            int   il,
+                   ggml_tensor ** out_gpu_sc = nullptr);
 
         // chunked lightning indexer + top-k over queries, returning { top_k, top_score } ([n_top_pool, n_tokens])
         std::pair<ggml_tensor *, ggml_tensor *> build_qsa_score_topk(

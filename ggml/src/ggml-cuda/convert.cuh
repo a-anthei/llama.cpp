@@ -37,6 +37,12 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// converts leading rows [0..max(kv_max[0..n_tiles))) of ne01 contiguous rows of ne00 elements
+typedef void (*to_fp16_prefix_cuda_t)(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const int32_t * kv_max, int32_t n_tiles, cudaStream_t stream);
+
+to_fp16_prefix_cuda_t ggml_get_to_fp16_prefix_cuda(ggml_type type);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {
